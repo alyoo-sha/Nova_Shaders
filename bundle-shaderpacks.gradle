@@ -1,0 +1,64 @@
+// =============================================================================
+// bundle-shaderpacks.gradle - упаковка шейдерпаков внутрь jar мода.
+//
+// Берёт packs/<id>.zip (solas.zip, reverie.zip, bliss.zip), распаковывает каждый в
+//   build/generated/shaderpacks/nova_shaders/packs/<id>/...
+// и пишет список файлов <id>.manifest (classpath не умеет перечислять папки).
+// Если у zip есть лишняя корневая папка (Pack/shaders/...), она срезается.
+// Если packs/ пуста - мод собирается без встроенных паков (тогда он ищет паки в shaderpacks).
+// Подключается из build.gradle:  apply from: 'bundle-shaderpacks.gradle'
+// =============================================================================
+import java.util.zip.ZipFile
+
+def packsDir = file('packs')
+def outDir = layout.buildDirectory.dir('generated/shaderpacks').get().asFile
+
+tasks.register('bundleShaderpacks') {
+    group = 'build'
+    description = 'Unpacks packs/*.zip into generated resources (nova_shaders/packs/<id>)'
+    inputs.files(fileTree(dir: packsDir, include: '*.zip'))
+    outputs.dir(outDir)
+
+    doLast {
+        project.delete(outDir)
+        def root = new File(outDir, 'nova_shaders/packs')
+        root.mkdirs()
+        (packsDir.listFiles({ f -> f.name.toLowerCase().endsWith('.zip') } as FileFilter) ?: new File[0])
+                .sort { it.name }.each { File zip ->
+            def id = zip.name.substring(0, zip.name.length() - 4).toLowerCase().replaceAll('[^a-z0-9_]', '_')
+            def zf = new ZipFile(zip)
+            try {
+                // корень пака = всё, что стоит перед "shaders/shaders.properties"
+                def prefix = null
+                zf.entries().each { e ->
+                    def n = e.name
+                    if (prefix == null || n.length() < prefix.length() + 'shaders/shaders.properties'.length()) {
+                        if (n == 'shaders/shaders.properties') prefix = ''
+                        else if (n.endsWith('/shaders/shaders.properties') && prefix == null)
+                            prefix = n.substring(0, n.length() - 'shaders/shaders.properties'.length())
+                    }
+                }
+                if (prefix == null) throw new GradleException("${zip.name}: no shaders/shaders.properties inside")
+                def dest = new File(root, id)
+                def manifest = []
+                zf.entries().each { e ->
+                    if (e.isDirectory() || !e.name.startsWith(prefix)) return
+                    def rel = e.name.substring(prefix.length())
+                    if (rel.contains('__MACOSX') || rel.endsWith('.DS_Store') || rel.startsWith('.git/')) return
+                    def target = new File(dest, rel)
+                    if (!target.canonicalPath.startsWith(dest.canonicalPath + File.separator)) return // zip-slip
+                    target.parentFile.mkdirs()
+                    zf.getInputStream(e).withCloseable { ins -> target.withOutputStream { it << ins } }
+                    manifest << rel
+                }
+                new File(root, "${id}.manifest").text = manifest.sort().join('\n') + '\n'
+                logger.lifecycle("bundleShaderpacks: ${zip.name} -> ${id} (${manifest.size()} files)")
+            } finally {
+                zf.close()
+            }
+        }
+    }
+}
+
+sourceSets.main.resources.srcDir(outDir)
+tasks.named('processResources') { dependsOn 'bundleShaderpacks' }
